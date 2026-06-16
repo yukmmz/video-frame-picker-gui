@@ -26,3 +26,12 @@ frame_timing.csv
 *.mkv
 *.m4v
 *.webm
+
+# --- Local Claude Code config & dev workspace (never published) ---
+.claude/
+CLAUDE.md
+scratch/
+
+# --- Local scratch notes (temporary, not source) ---
+*.tmp.md
+memo.tmp.md
