@@ -19,19 +19,28 @@ first unprocessed video. N also defaults to that CSV's column count (so re-runni
 -n keeps the same number of picks and never silently drops columns). (Just re-run the same
 command after stopping.)
 
+Defaults: step / N / shift-direction speed fall back to built-in values, but a per-workspace
+defaults file (frame_picker.defaults.json, next to this script, git-ignored) overrides them
+when present. Create it from the GUI with --set-defaults (no need to edit the file by hand).
+
 Usage:
     python frame_picker.py [VIDEO_FOLDER] [-n N] [-o OUTPUT_CSV]
                            [-e EXT ...] [-r] [--keyboard jis|us]
+    python frame_picker.py --set-defaults        # set workspace defaults in the GUI, then exit
 
     VIDEO_FOLDER      : folder containing the videos (optional; if omitted, an in-window
                         folder browser opens at startup so you can pick one)
     -n / --num        : number of frames to record per video. If omitted, defaults to the
-                        existing CSV's column count when resuming (frame_1..3 -> 3), else 1.
-                        Keys handle 1..9; also changeable at runtime via the menu (key "s").
+                        existing CSV's column count when resuming (frame_1..3 -> 3), else the
+                        workspace default (1 if unset). Keys handle 1..9; also changeable at
+                        runtime via the menu (key "s").
     -o / --output     : output CSV (default: <VIDEO_FOLDER>/frame_timing.csv)
     -e / --ext        : video extensions to scan (default: mp4 mov avi mkv m4v webm; case-insensitive)
     -r / --recursive  : also search sub-folders
-    --keyboard        : layout for shift+digit (jis / us; default jis)
+    --keyboard        : layout for shift+digit (jis / us). If omitted, uses the workspace
+                        default (see --set-defaults; jis if unset).
+    --set-defaults    : open a GUI to set this workspace's default step / N / shift speed /
+                        keyboard, save them to frame_picker.defaults.json, and exit (no folder)
 
 Keys (also shown in the on-screen help):
     1 .. N        : record the current frame as the N-th pick
@@ -56,6 +65,7 @@ Keys (also shown in the on-screen help):
 
 import argparse
 import csv
+import json
 import os
 
 import cv2
@@ -70,6 +80,12 @@ MAX_DISP_WIDTH = 1280     # max display width (downscale only)
 
 DEFAULT_EXTS = ["mp4", "mov", "avi", "mkv", "m4v", "webm"]  # scanned extensions
 DEFAULT_CSV_NAME = "frame_timing.csv"
+
+# Optional per-workspace defaults for step / N / shift speed. Written by --set-defaults,
+# read on startup; absent -> the built-in defaults above are used. Lives next to this script
+# (git-ignored) so it does not travel with the public repo.
+DEFAULTS_NAME = "frame_picker.defaults.json"
+DEFAULTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULTS_NAME)
 
 WINDOW = "Video Frame Picker"
 
@@ -202,6 +218,46 @@ def save_csv(csv_path, anns, num):
         for a in anns:
             w.writerow(a.row())
     os.replace(tmp, csv_path)
+
+
+# --------------------------------------------------------------------------- #
+# Workspace defaults (optional JSON file: step / num / fast_mult / keyboard)
+# --------------------------------------------------------------------------- #
+def load_defaults(path):
+    """Return the workspace defaults as {step, num, fast_mult, keyboard}. Missing file or
+    bad/invalid entries fall back to the built-in defaults (the app never fails to start)."""
+    base = {"step": DEFAULT_STEP, "num": 1, "fast_mult": FAST_MULTIPLIER, "keyboard": "jis"}
+    if not os.path.exists(path):
+        return base
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON is not an object")
+    except (OSError, ValueError) as e:
+        print(f"[warn] failed to read defaults file (using built-in defaults): {e}")
+        return base
+    out = dict(base)
+    for k in ("step", "num", "fast_mult"):
+        v = data.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+            out[k] = v
+    if data.get("keyboard") in ("jis", "us"):
+        out["keyboard"] = data["keyboard"]
+    out["step"] = min(out["step"], MAX_STEP)
+    return out
+
+
+def save_defaults(path, step, num, fast_mult, keyboard):
+    """Write the workspace defaults JSON atomically."""
+    data = {"step": int(step), "num": int(num), "fast_mult": int(fast_mult),
+            "keyboard": keyboard}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    return data
 
 
 # --------------------------------------------------------------------------- #
@@ -552,6 +608,75 @@ def edit_settings(num, fast_mult, max_recorded):
             return None
 
 
+def edit_defaults(step, num, fast_mult, keyboard):
+    """In-window editor for the workspace default step / shift speed / N / keyboard layout
+    (used by --set-defaults). Returns (step, num, fast_mult, keyboard) to save, or None if
+    cancelled.
+
+    Same key scheme as the settings menu: up/down pick a field; left/right (or -/+) change
+    it (the keyboard field toggles jis<->us); Enter or 'o' saves; q/ESC cancels.
+    """
+    sv, fv, nv, kb, sel = step, fast_mult, num, keyboard, 0
+    NF = 4  # number of fields
+    MIN_S, MAX_S, MIN_F, MAX_F, MIN_N, MAX_N = 1, MAX_STEP, 1, 100, 1, 9
+    dirty = True
+    while True:
+        if dirty:
+            title = [
+                f"Set workspace defaults        Video Frame Picker v{__version__}",
+                "[up/down] field   [left/right or -/+] change   [Enter/o] save   [q/ESC] cancel",
+                f"file: {DEFAULTS_PATH}",
+            ]
+            # N and keyboard are last: the least frequently changed settings.
+            body = [
+                (f"step (frames moved per <-/->)           : {sv}",
+                 (255, 255, 255) if sel == 0 else (190, 190, 190)),
+                (f"Shift+direction speed (x step)          : {fv}x",
+                 (255, 255, 255) if sel == 1 else (190, 190, 190)),
+                (f"N  (numbered frames recorded per video) : {nv}    (keys reach slots 1..9)",
+                 (255, 255, 255) if sel == 2 else (190, 190, 190)),
+                (f"keyboard layout (for shift+digit)       : {kb}   (left/right toggles jis/us)",
+                 (255, 255, 255) if sel == 3 else (190, 190, 190)),
+            ]
+            cv2.imshow(WINDOW, _menu_canvas(title, body, sel))
+            dirty = False
+
+        key = cv2.waitKeyEx(50)
+        if key == -1:
+            if _window_gone():
+                return None
+            continue
+        ch = key & 0xFF
+        if key in UP_KEYS or ch == ord("k"):
+            sel = (sel - 1) % NF; dirty = True
+        elif key in DOWN_KEYS or ch == ord("j"):
+            sel = (sel + 1) % NF; dirty = True
+        elif key in LEFT_KEYS or ch in (ord("-"), ord("_"), ord("[")):
+            if sel == 0:
+                sv = max(MIN_S, sv - 1)
+            elif sel == 1:
+                fv = max(MIN_F, fv - 1)
+            elif sel == 2:
+                nv = max(MIN_N, nv - 1)
+            else:
+                kb = "us" if kb == "jis" else "jis"
+            dirty = True
+        elif key in RIGHT_KEYS or ch in (ord("+"), ord("="), ord("]")):
+            if sel == 0:
+                sv = min(MAX_S, sv + 1)
+            elif sel == 1:
+                fv = min(MAX_F, fv + 1)
+            elif sel == 2:
+                nv = min(MAX_N, nv + 1)
+            else:
+                kb = "us" if kb == "jis" else "jis"
+            dirty = True
+        elif ch in (13, 10) or ch == ord("o"):  # save
+            return sv, nv, fv, kb
+        elif ch in (ord("q"), 27):
+            return None
+
+
 def max_recorded_slot(anns):
     """Highest 1-based slot index that holds data across all videos, counting both live picks
     and ones stashed by a lower N (0 if none). Used to note what a smaller N would hide."""
@@ -581,14 +706,19 @@ def parse_args():
     p.add_argument("-n", "--num", type=int, default=None,
                    help="number of frames to record per video. If omitted, it defaults to the "
                         "existing CSV's column count when resuming (e.g. a CSV with frame_1..3 "
-                        "-> 3), or 1 when there is no CSV.")
+                        "-> 3), else the workspace default (see --set-defaults; 1 if unset).")
     p.add_argument("-o", "--output", default=None,
                    help=f"output CSV (default: <folder>/{DEFAULT_CSV_NAME})")
     p.add_argument("-e", "--ext", nargs="+", default=DEFAULT_EXTS,
                    help="video extensions, case-insensitive (default: " + " ".join(DEFAULT_EXTS) + ")")
     p.add_argument("-r", "--recursive", action="store_true", help="also search sub-folders")
-    p.add_argument("--keyboard", choices=["jis", "us"], default="jis",
-                   help="keyboard layout for shift+digit (default jis)")
+    p.add_argument("--keyboard", choices=["jis", "us"], default=None,
+                   help="keyboard layout for shift+digit. If omitted, uses the workspace "
+                        "default (see --set-defaults; jis if unset).")
+    p.add_argument("--set-defaults", action="store_true",
+                   help=f"open a GUI to set this workspace's default step / N / shift speed / "
+                        f"keyboard, save them to {DEFAULTS_NAME} (next to this script), and exit. "
+                        f"No video folder is needed.")
     return p.parse_args()
 
 
@@ -611,8 +741,21 @@ def collect_videos(folder, exts, recursive):
 
 def main():
     a = parse_args()
+    defaults = load_defaults(DEFAULTS_PATH)
 
     cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+
+    # --set-defaults: edit and save the workspace defaults in the GUI, then exit (no videos).
+    if a.set_defaults:
+        res = edit_defaults(defaults["step"], defaults["num"], defaults["fast_mult"],
+                            defaults["keyboard"])
+        cv2.destroyAllWindows()
+        if res is None:
+            print("[abort] defaults unchanged.")
+            return
+        saved = save_defaults(DEFAULTS_PATH, *res)
+        print(f"[done] saved defaults to {DEFAULTS_PATH}: {saved}")
+        return
 
     # resolve the video folder: use the CLI argument, or open the in-window browser
     folder = a.folder
@@ -627,11 +770,12 @@ def main():
         print(f"[info] selected folder: {folder}")
 
     csv_path = a.output or os.path.join(folder, DEFAULT_CSV_NAME)
-    shift_map = build_shift_map(a.keyboard)
-    fast_mult = FAST_MULTIPLIER  # shift+direction multiplier (runtime-adjustable via settings)
+    keyboard = a.keyboard if a.keyboard is not None else defaults["keyboard"]
+    shift_map = build_shift_map(keyboard)
+    fast_mult = defaults["fast_mult"]  # shift+direction multiplier (runtime-adjustable via settings)
 
-    # decide N: an explicit -n wins; otherwise default to the existing CSV's column count
-    # (so resuming a frame_1..frame_3 CSV uses N=3), falling back to 1 when there is none.
+    # decide N: an explicit -n wins; otherwise the existing CSV's column count when resuming
+    # (so a frame_1..frame_3 CSV uses N=3), otherwise the workspace default.
     inferred = infer_num_from_csv(csv_path)
     if a.num is not None:
         num = a.num
@@ -642,7 +786,7 @@ def main():
             print(f"[warn] -n {num} overrides the existing CSV (N={inferred}); "
                   f"saving will rewrite it to N={num} (extra columns are dropped).")
     else:
-        num = inferred if inferred >= 1 else 1
+        num = inferred if inferred >= 1 else defaults["num"]
         if inferred:
             print(f"[resume] existing CSV has N={inferred}; defaulting to N={num} "
                   f"(override with -n).")
@@ -653,7 +797,7 @@ def main():
     if not paths:
         print(f"[error] no videos found: {folder} (ext={a.ext}, recursive={a.recursive})")
         return
-    print(f"[info] processing {len(paths)} videos. N={num}, keyboard={a.keyboard}, CSV: {csv_path}")
+    print(f"[info] processing {len(paths)} videos. N={num}, keyboard={keyboard}, CSV: {csv_path}")
 
     # read metadata (fps) up front
     anns = []
@@ -676,7 +820,7 @@ def main():
         print(f"[resume] resuming from existing CSV. processed {done_count()}/{len(paths)}. "
               f"starting at first pending #{idx + 1} ({anns[idx].filename}).")
 
-    step = DEFAULT_STEP
+    step = defaults["step"]
     input_buf = None  # None=normal / str=typing a step value
     show_help = True
     flash = None      # save indicator (kept until next key)

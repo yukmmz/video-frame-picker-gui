@@ -19,6 +19,9 @@ venv/
 frame_timing.csv
 *.csv
 
+# Per-workspace defaults written by --set-defaults (local preference, not source).
+frame_picker.defaults.json
+
 # --- Sample media (don't commit large video files) ---
 *.mp4
 *.mov
