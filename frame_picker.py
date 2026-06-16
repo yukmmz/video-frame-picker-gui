@@ -32,6 +32,10 @@ Keys (also shown in the on-screen help):
                     (e.g. at frame 143, pressing "3" stores 143 as pick #3)
     shift+1 .. N  : clear the N-th pick (set to None)
     -> / l / .    : step forward       <- / j / ,   : step backward
+    shift+l/. (L/>) : fast forward x3  shift+j/, (J/<) : fast backward x3
+                    (moves FAST_MULTIPLIER=3 times the current step at once;
+                     shift on the arrow keys themselves is unreliable in OpenCV,
+                     so the shifted letter/punct aliases are used)
     g             : jump to first frame
     ] / +         : step +1            [ / -        : step -1
     f             : type the step size directly (digits -> Enter to confirm / ESC cancel / Backspace)
@@ -49,6 +53,7 @@ import os
 import cv2
 
 DEFAULT_STEP = 1          # frames advanced per click by default
+FAST_MULTIPLIER = 3       # shift+direction moves this many times the step (3x speed)
 MAX_STEP = 100000         # upper bound for typed step (runaway guard)
 MAX_DISP_WIDTH = 1280     # max display width (downscale only)
 
@@ -180,6 +185,7 @@ def put_lines(img, lines, org, scale=0.6, color=(255, 255, 255), thick=1, pad=6)
 HELP_LINES = [
     "[1..N] record slot at current frame   [shift+1..N] clear slot",
     "[<-/j/,] back  [->/l/.] fwd  [g] head",
+    "[shift+j/, = J/<] back x3  [shift+l/. = L/>] fwd x3",
     "[-/[ ] step-1  [+/] ] step+1  [f] set step (number)",
     "[b] BUST toggle  [n] next  [p] prev  [w] save",
     "[h] help on/off  [q/ESC] quit",
@@ -295,6 +301,16 @@ class Video:
 # Arrow keys differ per platform/backend, so accept several candidate codes.
 LEFT_KEYS = {2424832, 65361, 63234, 81}   # win / linux / macos / fallback
 RIGHT_KEYS = {2555904, 65363, 63235, 83}
+
+# Shift + direction = fast move (FAST_MULTIPLIER x step). OpenCV's waitKeyEx does not
+# reliably expose the shift modifier on the actual arrow keys (the native macOS backend
+# in particular gives the same code with or without shift), so "shift + left/right" is
+# implemented via the shifted forms of the existing letter/punct nav aliases, which carry
+# distinct, portable ASCII codes:
+#   shift+l / shift+. -> 'L' / '>'  (fast forward)
+#   shift+j / shift+, -> 'J' / '<'  (fast back)
+FAST_FWD_CHARS = {ord("L"), ord(">")}
+FAST_BACK_CHARS = {ord("J"), ord("<")}
 
 # shift+digit yields a symbol that depends on keyboard layout. ascii code -> slot (1..9).
 SHIFT_DIGIT_MAPS = {
@@ -476,7 +492,13 @@ def main():
             else:
                 print(f"[skip] slot#{n} is outside N={num}")
             need_redraw = True
-        # --- navigation ---
+        # --- navigation (shift = fast / FAST_MULTIPLIER x step) ---
+        elif ch in FAST_FWD_CHARS:   # shift+l / shift+. : fast forward
+            cur_frame = min(cur_frame + step * FAST_MULTIPLIER, video.total - 1)
+            need_redraw = True
+        elif ch in FAST_BACK_CHARS:  # shift+j / shift+, : fast backward
+            cur_frame = max(cur_frame - step * FAST_MULTIPLIER, 0)
+            need_redraw = True
         elif key in RIGHT_KEYS or ch in (ord("l"), ord(".")):
             cur_frame = min(cur_frame + step, video.total - 1)
             need_redraw = True
