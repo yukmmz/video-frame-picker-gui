@@ -231,14 +231,16 @@ def put_lines(img, lines, org, scale=0.6, color=(255, 255, 255), thick=1, pad=6)
         y += lh
 
 
-HELP_LINES = [
-    "[1..N] record slot at current frame   [shift+1..N] clear slot",
-    "[<-/j/,] back  [->/l/.] fwd  [g] head",
-    "[shift+j/, = J/<] back x3  [shift+l/. = L/>] fwd x3",
-    "[-/[ ] step-1  [+/] ] step+1  [f] set step (number)",
-    "[b] BUST toggle  [n] next  [p] prev  [w] save",
-    "[s] settings (N / shift speed)  [h] help on/off  [q/ESC] quit",
-]
+def help_lines(fast_mult):
+    """Help overlay text. The fast-move multiplier is shown live so it tracks the setting."""
+    return [
+        "[1..N] record slot at current frame   [shift+1..N] clear slot",
+        "[<-/j/,] back  [->/l/.] fwd  [g] head",
+        f"[shift+j/, = J/<] back x{fast_mult}  [shift+l/. = L/>] fwd x{fast_mult}",
+        "[-/[ ] step-1  [+/] ] step+1  [f] set step (number)",
+        "[b] BUST toggle  [n] next  [p] prev  [w] save",
+        "[s] settings (N / shift speed)  [h] help on/off  [q/ESC] quit",
+    ]
 
 
 def slot_color(i):
@@ -246,7 +248,7 @@ def slot_color(i):
 
 
 def render(frame_bgr, ann, idx, total, cur_frame, total_frames, step, show_help,
-           input_buf=None, progress=None, flash=None):
+           input_buf=None, progress=None, flash=None, fast_mult=FAST_MULTIPLIER):
     img = frame_bgr.copy()
     h0, w0 = img.shape[:2]
     if w0 > MAX_DISP_WIDTH:
@@ -261,7 +263,8 @@ def render(frame_bgr, ann, idx, total, cur_frame, total_frames, step, show_help,
         (f"fps={ann.fps:.3f}   frame {cur_frame}/{total_frames - 1}   "
          f"t={fmt_time(cur_frame, ann.fps)} ({cur_frame / ann.fps:.3f}s)", c),
         (f"step = {input_buf}_  (typing... Enter=OK / ESC=cancel)" if input_buf is not None
-         else f"step = {step} frame(s)", r if input_buf is not None else y),
+         else f"step = {step} frame(s)   shift = x{fast_mult} ({step * fast_mult} frames)",
+         r if input_buf is not None else y),
     ]
     # pending summary (which slots are still missing)
     if ann.bust:
@@ -293,8 +296,9 @@ def render(frame_bgr, ann, idx, total, cur_frame, total_frames, step, show_help,
 
     if show_help:
         hh = img.shape[0]
-        put_lines(img, [(t, (200, 200, 200)) for t in HELP_LINES],
-                  (10, hh - 16 * (len(HELP_LINES) + 1) - 10), scale=0.48)
+        hlines = help_lines(fast_mult)
+        put_lines(img, [(t, (200, 200, 200)) for t in hlines],
+                  (10, hh - 16 * (len(hlines) + 1) - 10), scale=0.48)
 
     # marker strip at the top: one tick per recorded slot (colored + numbered), current = white
     wimg = img.shape[1]
@@ -695,7 +699,8 @@ def main():
                 cur_img = frame
             if cur_img is not None:
                 render(cur_img, anns[idx], idx, len(paths), cur_frame, video.total,
-                       step, show_help, input_buf, (done_count(), len(paths)), flash)
+                       step, show_help, input_buf, (done_count(), len(paths)), flash,
+                       fast_mult=fast_mult)
             need_redraw = False
 
         key = cv2.waitKeyEx(50)
