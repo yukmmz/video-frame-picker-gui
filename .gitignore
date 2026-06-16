@@ -1,0 +1,28 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- uv / virtualenv ---
+.venv/
+venv/
+# uv.lock IS committed (kept for reproducible installs) — do not ignore it.
+
+# --- OS / editor ---
+.DS_Store
+.idea/
+.vscode/
+
+# --- Tool output (user data, not source) ---
+# CSV written by the app; users keep their own results out of the repo.
+frame_timing.csv
+*.csv
+
+# --- Sample media (don't commit large video files) ---
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.m4v
+*.webm

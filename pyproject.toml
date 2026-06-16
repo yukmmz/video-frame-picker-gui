@@ -1,0 +1,19 @@
+[project]
+name = "video-frame-picker-gui"
+version = "0.1.0"
+description = "A keyboard-driven OpenCV GUI to visually pick N numbered frames per video and log their timestamps to CSV."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Yu Kamimizu" }]
+keywords = ["opencv", "video", "annotation", "frame", "timestamp", "gui", "labeling"]
+dependencies = [
+    "opencv-python>=4.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/yukmmz/video-frame-picker-gui"
+
+# Single-file script, not an installable package: tell uv not to build it.
+[tool.uv]
+package = false
