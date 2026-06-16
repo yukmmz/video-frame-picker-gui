@@ -61,6 +61,8 @@ import os
 import cv2
 import numpy as np  # ships with opencv-python; used for the in-window browser/settings canvas
 
+__version__ = "0.1.0"     # keep in sync with pyproject.toml [project].version
+
 DEFAULT_STEP = 1          # frames advanced per click by default
 FAST_MULTIPLIER = 3       # shift+direction moves this many times the step (3x speed)
 MAX_STEP = 100000         # upper bound for typed step (runaway guard)
@@ -504,7 +506,7 @@ def edit_settings(num, fast_mult, max_recorded):
     while True:
         if dirty:
             title = [
-                "Settings  (rarely changed)",
+                f"Settings  (rarely changed)        Video Frame Picker v{__version__}",
                 "[up/down] field   [left/right or -/+] change   [Enter/o] apply   [q/ESC] cancel",
             ]
             # N is last: it is the least frequently changed setting.
