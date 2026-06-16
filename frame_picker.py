@@ -4,24 +4,30 @@ Video Frame Picker GUI — visually pick N numbered frames per video and log the
 For each video in a folder, you scrub frame-by-frame and record up to N "numbered
 frames" (e.g. event start / pass / end). Each pick is stored as a frame index and a
 time in seconds, written incrementally to a CSV. The number of picks per video, N,
-is set on the command line (default 1).
+is set on the command line (default 1) and can also be changed at runtime (key "s").
     Example: an inclined-plane experiment recording "starts moving" and "crosses the
     finish line" -> two picks per video -> run with -n 2.
 
-Everything runs in a single OpenCV window driven by the keyboard (no tkinter needed).
+Everything runs in a single OpenCV window driven by the keyboard (no tkinter needed) —
+including the startup folder browser and the settings menu, both drawn in the window.
 All videos in the folder are processed without closing the window (switch with n / p).
 Saving is automatic on every edit (a green "SAVED" badge appears top-right and stays
 until the next key press). Mistakes can be undone, and bad clips can be flagged.
 
 Resume: if the output CSV already exists, it is loaded and the session resumes from the
-first unprocessed video. (Just re-run the same command after stopping.)
+first unprocessed video. N also defaults to that CSV's column count (so re-running without
+-n keeps the same number of picks and never silently drops columns). (Just re-run the same
+command after stopping.)
 
 Usage:
-    python frame_picker.py VIDEO_FOLDER [-n N] [-o OUTPUT_CSV]
+    python frame_picker.py [VIDEO_FOLDER] [-n N] [-o OUTPUT_CSV]
                            [-e EXT ...] [-r] [--keyboard jis|us]
 
-    VIDEO_FOLDER      : folder containing the videos (required)
-    -n / --num        : number of frames to record per video (default 1; keys handle 1..9)
+    VIDEO_FOLDER      : folder containing the videos (optional; if omitted, an in-window
+                        folder browser opens at startup so you can pick one)
+    -n / --num        : number of frames to record per video. If omitted, defaults to the
+                        existing CSV's column count when resuming (frame_1..3 -> 3), else 1.
+                        Keys handle 1..9; also changeable at runtime via the menu (key "s").
     -o / --output     : output CSV (default: <VIDEO_FOLDER>/frame_timing.csv)
     -e / --ext        : video extensions to scan (default: mp4 mov avi mkv m4v webm; case-insensitive)
     -r / --recursive  : also search sub-folders
@@ -33,7 +39,8 @@ Keys (also shown in the on-screen help):
     shift+1 .. N  : clear the N-th pick (set to None)
     -> / l / .    : step forward       <- / j / ,   : step backward
     shift+l/. (L/>) : fast forward x3  shift+j/, (J/<) : fast backward x3
-                    (moves FAST_MULTIPLIER=3 times the current step at once;
+                    (moves the current step x the shift speed, default 3, at once;
+                     change the speed in the settings menu, key "s";
                      shift on the arrow keys themselves is unreliable in OpenCV,
                      so the shifted letter/punct aliases are used)
     g             : jump to first frame
@@ -42,6 +49,7 @@ Keys (also shown in the on-screen help):
     b             : flag this clip as BUST (press again to un-flag; clears all picks)
     n             : next video         p            : previous video
     w             : save CSV manually (saving is automatic anyway)
+    s             : settings menu (rarely changed: N and the shift+direction speed)
     h             : toggle help overlay
     q / ESC       : quit
 """
@@ -51,6 +59,7 @@ import csv
 import os
 
 import cv2
+import numpy as np  # ships with opencv-python; used for the in-window browser/settings canvas
 
 DEFAULT_STEP = 1          # frames advanced per click by default
 FAST_MULTIPLIER = 3       # shift+direction moves this many times the step (3x speed)
@@ -81,6 +90,9 @@ class Annotation:
         self.num = num
         self.frames = [None] * num  # frames[i-1] is the i-th pick
         self.bust = False
+        # picks hidden by lowering N are kept here (slot number -> frame) so that raising N
+        # again restores them. In-memory only (this session); not written to the CSV.
+        self.stash = {}
 
     @property
     def status(self):
@@ -97,10 +109,32 @@ class Annotation:
 
     def set_slot(self, n, frame):
         self.frames[n - 1] = frame
+        self.stash.pop(n, None)  # the live value is authoritative
         self.bust = False
 
     def clear_slot(self, n):
         self.frames[n - 1] = None
+        self.stash.pop(n, None)  # explicit clear: don't resurrect on a later N increase
+
+    def resize(self, new_num):
+        """Change how many slots are active. Lowering N hides the extra picks in `stash`
+        (kept, not lost); raising N restores any stashed picks for the slots brought back."""
+        cur = len(self.frames)
+        if new_num < cur:
+            for i in range(new_num, cur):
+                slot = i + 1
+                if self.frames[i] is not None:
+                    self.stash[slot] = self.frames[i]
+                else:
+                    self.stash.pop(slot, None)  # an empty slot stays empty if restored
+            self.frames = self.frames[:new_num]
+        elif new_num > cur:
+            self.frames = self.frames + [None] * (new_num - cur)
+            for i in range(cur, new_num):
+                slot = i + 1
+                if slot in self.stash:
+                    self.frames[i] = self.stash.pop(slot)
+        self.num = new_num
 
     def row(self):
         fmt = lambda v: "" if v is None else (f"{v:.6f}" if isinstance(v, float) else str(v))
@@ -119,6 +153,21 @@ def csv_fields(num):
         fields += [f"frame_{i}", f"sec_{i}"]
     fields.append("status")
     return fields
+
+
+def infer_num_from_csv(csv_path):
+    """Return how many frame_i columns an existing CSV has, i.e. the N it was written with
+    (0 if the file is missing or has no such columns). Used to default N when resuming."""
+    if not os.path.exists(csv_path):
+        return 0
+    try:
+        with open(csv_path, newline="") as f:
+            header = next(csv.reader(f), [])
+    except OSError:
+        return 0
+    nums = [int(c[len("frame_"):]) for c in header
+            if c.startswith("frame_") and c[len("frame_"):].isdigit()]
+    return max(nums) if nums else 0
 
 
 def load_existing(csv_path, anns, num):
@@ -188,7 +237,7 @@ HELP_LINES = [
     "[shift+j/, = J/<] back x3  [shift+l/. = L/>] fwd x3",
     "[-/[ ] step-1  [+/] ] step+1  [f] set step (number)",
     "[b] BUST toggle  [n] next  [p] prev  [w] save",
-    "[h] help on/off  [q/ESC] quit",
+    "[s] settings (N / shift speed)  [h] help on/off  [q/ESC] quit",
 ]
 
 
@@ -301,6 +350,8 @@ class Video:
 # Arrow keys differ per platform/backend, so accept several candidate codes.
 LEFT_KEYS = {2424832, 65361, 63234, 81}   # win / linux / macos / fallback
 RIGHT_KEYS = {2555904, 65363, 63235, 83}
+UP_KEYS = {2490368, 65362, 63232, 82}     # used by the folder browser / settings menus
+DOWN_KEYS = {2621440, 65364, 63233, 84}
 
 # Shift + direction = fast move (FAST_MULTIPLIER x step). OpenCV's waitKeyEx does not
 # reliably expose the shift modifier on the actual arrow keys (the native macOS backend
@@ -331,12 +382,200 @@ def build_shift_map(layout):
 
 
 # --------------------------------------------------------------------------- #
+# In-window menus (folder browser + settings). Both draw on a plain canvas in the
+# same OpenCV window, so no extra GUI toolkit (e.g. tkinter) is needed.
+# --------------------------------------------------------------------------- #
+def _menu_canvas(title_lines, body_lines, sel=None, w=900, h=600):
+    """Render a simple menu: bold-ish title block, then body rows. If `sel` is given,
+    the body row at that index gets a highlight bar. body_lines is a list of (text, color)."""
+    img = np.zeros((h, w, 3), np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    y = 36
+    for t in title_lines:
+        cv2.putText(img, t, (24, y), font, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        y += 30
+    y += 8
+    lh = 28
+    for i, (text, color) in enumerate(body_lines):
+        ytop = y + i * lh
+        if sel is not None and i == sel:
+            cv2.rectangle(img, (16, ytop - 20), (w - 16, ytop + 8), (70, 70, 70), -1)
+        cv2.putText(img, text, (28, ytop), font, 0.6, color, 1, cv2.LINE_AA)
+    return img
+
+
+def _window_gone():
+    try:
+        return cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True
+
+
+def browse_for_folder(start_dir, exts):
+    """In-window folder browser (OpenCV only). Returns the chosen absolute path, or None
+    if cancelled / the window is closed.
+
+    Keys: up/down (or k/j) move the cursor; Enter or -> opens the highlighted sub-folder;
+    Backspace or <- goes up to the parent; 'o' chooses the current folder; q/ESC cancels.
+    """
+    wanted = {("." + e.lower().lstrip(".")) for e in exts}
+    cur = os.path.abspath(start_dir if os.path.isdir(start_dir) else os.getcwd())
+
+    def list_dirs(d):
+        try:
+            return sorted(n for n in os.listdir(d)
+                          if not n.startswith(".") and os.path.isdir(os.path.join(d, n)))
+        except OSError:
+            return []
+
+    def count_videos(d):
+        try:
+            return sum(1 for n in os.listdir(d)
+                       if os.path.splitext(n)[1].lower() in wanted
+                       and os.path.isfile(os.path.join(d, n)))
+        except OSError:
+            return 0
+
+    dirs = list_dirs(cur)
+    nvid = count_videos(cur)
+    sel, top, visible = 0, 0, 16
+    dirty = True
+    while True:
+        entries = [".. (parent)"] + dirs
+        sel = max(0, min(sel, len(entries) - 1))
+        if sel < top:
+            top = sel
+        elif sel >= top + visible:
+            top = sel - visible + 1
+        if dirty:
+            title = [
+                "Select a video folder",
+                "[up/down] move   [Enter/->] open   [Backspace/<-] up   [o] choose this   [q/ESC] cancel",
+                f"current: {cur}",
+                f"videos in this folder: {nvid}   (press 'o' to use it)",
+            ]
+            body = []
+            for i in range(top, min(len(entries), top + visible)):
+                col = (255, 255, 255) if i == sel else (190, 190, 190)
+                body.append((entries[i], col))
+            if not dirs:
+                body.append(("  (no sub-folders here)", (140, 140, 140)))
+            cv2.imshow(WINDOW, _menu_canvas(title, body, sel - top if sel >= top else None))
+            dirty = False
+
+        key = cv2.waitKeyEx(50)
+        if key == -1:
+            if _window_gone():
+                return None
+            continue
+        ch = key & 0xFF
+        if key in UP_KEYS or ch == ord("k"):
+            sel -= 1; dirty = True
+        elif key in DOWN_KEYS or ch == ord("j"):
+            sel += 1; dirty = True
+        elif key in RIGHT_KEYS or ch in (13, 10):  # open highlighted entry
+            cur = os.path.dirname(cur) if sel == 0 else os.path.join(cur, entries[sel])
+            cur = cur or os.path.sep
+            dirs, nvid, sel, top, dirty = list_dirs(cur), count_videos(cur), 0, 0, True
+        elif key in LEFT_KEYS or ch in (8, 127):  # go up to parent
+            cur = os.path.dirname(cur) or os.path.sep
+            dirs, nvid, sel, top, dirty = list_dirs(cur), count_videos(cur), 0, 0, True
+        elif ch == ord("o"):  # choose current folder
+            return cur
+        elif ch in (ord("q"), 27):
+            return None
+
+
+def edit_settings(num, fast_mult, max_recorded):
+    """In-window settings editor. Returns (new_num, new_fast_mult), or None if cancelled.
+
+    Keys: up/down select a field; left/right (or -/+) change it; Enter or 'o' applies;
+    q/ESC cancels. `max_recorded` is the highest 1-based slot holding data across all videos;
+    lowering N below it notes that those picks are hidden but kept (restored if N is raised
+    again this session).
+    """
+    nv, fv, sel = num, fast_mult, 0
+    MIN_N, MAX_N, MIN_F, MAX_F = 1, 9, 1, 100
+    dirty = True
+    while True:
+        if dirty:
+            title = [
+                "Settings  (rarely changed)",
+                "[up/down] field   [left/right or -/+] change   [Enter/o] apply   [q/ESC] cancel",
+            ]
+            # N is last: it is the least frequently changed setting.
+            body = [
+                (f"Shift+direction speed (x current step)  : {fv}x   (e.g. step 5 -> {fv * 5} frames)",
+                 (255, 255, 255) if sel == 0 else (190, 190, 190)),
+                (f"N  (numbered frames recorded per video) : {nv}    (keys reach slots 1..9)",
+                 (255, 255, 255) if sel == 1 else (190, 190, 190)),
+            ]
+            if nv < max_recorded:
+                body.append(("", (0, 0, 0)))
+                body.append((f"note: slots {nv + 1}..{max_recorded} are hidden while N={nv}, but "
+                             f"kept in memory - raise N again to restore them (this session).",
+                             (0, 220, 255)))
+            cv2.imshow(WINDOW, _menu_canvas(title, body, sel if sel < 2 else None))
+            dirty = False
+
+        key = cv2.waitKeyEx(50)
+        if key == -1:
+            if _window_gone():
+                return None
+            continue
+        ch = key & 0xFF
+        if key in UP_KEYS or ch == ord("k"):
+            sel = (sel - 1) % 2; dirty = True
+        elif key in DOWN_KEYS or ch == ord("j"):
+            sel = (sel + 1) % 2; dirty = True
+        elif key in LEFT_KEYS or ch in (ord("-"), ord("_"), ord("[")):
+            if sel == 0:
+                fv = max(MIN_F, fv - 1)
+            else:
+                nv = max(MIN_N, nv - 1)
+            dirty = True
+        elif key in RIGHT_KEYS or ch in (ord("+"), ord("="), ord("]")):
+            if sel == 0:
+                fv = min(MAX_F, fv + 1)
+            else:
+                nv = min(MAX_N, nv + 1)
+            dirty = True
+        elif ch in (13, 10) or ch == ord("o"):  # apply
+            return nv, fv
+        elif ch in (ord("q"), 27):
+            return None
+
+
+def max_recorded_slot(anns):
+    """Highest 1-based slot index that holds data across all videos, counting both live picks
+    and ones stashed by a lower N (0 if none). Used to note what a smaller N would hide."""
+    m = 0
+    for a in anns:
+        for i, fr in enumerate(a.frames):
+            if fr is not None:
+                m = max(m, i + 1)
+        if a.stash:
+            m = max(m, max(a.stash))
+    return m
+
+
+def resize_annotations(anns, new_num):
+    """Resize every annotation to new_num, stashing/restoring hidden picks (see Annotation.resize)."""
+    for a in anns:
+        a.resize(new_num)
+
+
+# --------------------------------------------------------------------------- #
 def parse_args():
     p = argparse.ArgumentParser(
         description="Visually pick N numbered frames per video and log their timestamps to CSV.")
-    p.add_argument("folder", help="folder containing the videos (required)")
-    p.add_argument("-n", "--num", type=int, default=1,
-                   help="number of frames to record per video (default 1)")
+    p.add_argument("folder", nargs="?", default=None,
+                   help="folder containing the videos (optional; if omitted, an in-window "
+                        "folder browser opens at startup)")
+    p.add_argument("-n", "--num", type=int, default=None,
+                   help="number of frames to record per video. If omitted, it defaults to the "
+                        "existing CSV's column count when resuming (e.g. a CSV with frame_1..3 "
+                        "-> 3), or 1 when there is no CSV.")
     p.add_argument("-o", "--output", default=None,
                    help=f"output CSV (default: <folder>/{DEFAULT_CSV_NAME})")
     p.add_argument("-e", "--ext", nargs="+", default=DEFAULT_EXTS,
@@ -366,19 +605,43 @@ def collect_videos(folder, exts, recursive):
 
 def main():
     a = parse_args()
+
+    cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+
+    # resolve the video folder: use the CLI argument, or open the in-window browser
     folder = a.folder
-    if not os.path.isdir(folder):
-        print(f"[error] folder not found: {folder}")
-        return
-    num = a.num
-    if num < 1:
-        print(f"[warn] num={num} is invalid; using 1.")
-        num = 1
-    if num > 9:
-        print(f"[warn] num={num}: only slots 1..9 are reachable by keys; 10+ cannot be recorded.")
+    if folder is None or not os.path.isdir(folder):
+        if folder is not None:
+            print(f"[warn] folder not found: {folder}; opening folder browser.")
+        folder = browse_for_folder(os.getcwd(), a.ext)
+        if folder is None:
+            print("[abort] no folder selected.")
+            cv2.destroyAllWindows()
+            return
+        print(f"[info] selected folder: {folder}")
 
     csv_path = a.output or os.path.join(folder, DEFAULT_CSV_NAME)
     shift_map = build_shift_map(a.keyboard)
+    fast_mult = FAST_MULTIPLIER  # shift+direction multiplier (runtime-adjustable via settings)
+
+    # decide N: an explicit -n wins; otherwise default to the existing CSV's column count
+    # (so resuming a frame_1..frame_3 CSV uses N=3), falling back to 1 when there is none.
+    inferred = infer_num_from_csv(csv_path)
+    if a.num is not None:
+        num = a.num
+        if num < 1:
+            print(f"[warn] num={num} is invalid; using 1.")
+            num = 1
+        if inferred and inferred != num:
+            print(f"[warn] -n {num} overrides the existing CSV (N={inferred}); "
+                  f"saving will rewrite it to N={num} (extra columns are dropped).")
+    else:
+        num = inferred if inferred >= 1 else 1
+        if inferred:
+            print(f"[resume] existing CSV has N={inferred}; defaulting to N={num} "
+                  f"(override with -n).")
+    if num > 9:
+        print(f"[warn] num={num}: only slots 1..9 are reachable by keys; 10+ cannot be recorded.")
 
     paths = collect_videos(folder, a.ext, a.recursive)
     if not paths:
@@ -399,8 +662,6 @@ def main():
 
     def done_count():
         return sum(1 for a in anns if a.status)  # OK or BUST counts as processed
-
-    cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
 
     # resume: if a CSV existed, start from the first unprocessed (empty-status) video
     idx = 0
@@ -492,12 +753,12 @@ def main():
             else:
                 print(f"[skip] slot#{n} is outside N={num}")
             need_redraw = True
-        # --- navigation (shift = fast / FAST_MULTIPLIER x step) ---
+        # --- navigation (shift = fast / fast_mult x step) ---
         elif ch in FAST_FWD_CHARS:   # shift+l / shift+. : fast forward
-            cur_frame = min(cur_frame + step * FAST_MULTIPLIER, video.total - 1)
+            cur_frame = min(cur_frame + step * fast_mult, video.total - 1)
             need_redraw = True
         elif ch in FAST_BACK_CHARS:  # shift+j / shift+, : fast backward
-            cur_frame = max(cur_frame - step * FAST_MULTIPLIER, 0)
+            cur_frame = max(cur_frame - step * fast_mult, 0)
             need_redraw = True
         elif key in RIGHT_KEYS or ch in (ord("l"), ord(".")):
             cur_frame = min(cur_frame + step, video.total - 1)
@@ -518,11 +779,24 @@ def main():
         elif ch == ord("f"):  # type the step value directly
             input_buf = ""
             need_redraw = True
+        # --- settings menu (rarely-changed: N and shift speed) ---
+        elif ch == ord("s"):
+            res = edit_settings(num, fast_mult, max_recorded_slot(anns))
+            if res is not None:
+                new_num, fast_mult = res
+                if new_num != num:
+                    resize_annotations(anns, new_num)
+                    num = new_num
+                save_csv(csv_path, anns, num)
+                flash = f"SAVED  settings: N={num}  shift={fast_mult}x"
+                print(f"[settings] N={num}, shift_mult={fast_mult}")
+            need_redraw = True
         # --- bust ---
         elif ch == ord("b"):
             ann.bust = not ann.bust
             if ann.bust:
                 ann.frames = [None] * num
+                ann.stash.clear()  # BUST clears all picks, including hidden ones
             save_csv(csv_path, anns, num)
             flash = f"SAVED  {'BUST' if ann.bust else 'un-bust'}"
             print(f"[bust] {ann.filename} -> {'BUST' if ann.bust else 'un-bust'}")
