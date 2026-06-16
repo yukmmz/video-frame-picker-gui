@@ -32,6 +32,7 @@ frame_picker.defaults.json
 
 # --- Local Claude Code config & dev workspace (never published) ---
 .claude/
+.claudeignore
 CLAUDE.md
 scratch/
 
